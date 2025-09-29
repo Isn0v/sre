@@ -1,0 +1,112 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-app
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web-app
+  template:
+    metadata:
+      labels:
+        app: web-app
+    spec:
+      affinity: # каждая реплика идет на разные ноды в разных зонах. Это обеспечит максимальную отказоустойсивость
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: my-app
+              topologyKey: topology.kubernetes.io/zone
+      containers:
+      - name: web-app-container
+        image: my-web-app:latest
+        ports:
+        - containerPort: 80
+        resources:
+          requests:
+            memory: "128Mi" # по условию задачи, средние затраты по памяти - 128Mi
+            cpu: "100m" # по условию задачи, средние затраты по CPU - 0.1
+          limits: # Верхняя граница по ресурсам, подобранная эмпирически
+            memory: "256Mi"
+            cpu: "500m"
+        # Про проверки котовности и живности в ТЗ нет требований (можно предположить, что их нет). Нам важна только проверка на инициализацию
+        startupProbe: # 
+          httpGet:
+          # Пусть в приложении настроена првоерка запуска на этом эндпоинте и мы будем ее проверять после 10 секунд (как указано в ТЗ)
+            path: /healthz 
+            port: 80
+          failureThreshold: 10 # Пусть максимальное количество неудачных проверок - 10
+          periodSeconds: 10 # проверяем каждые 10 секунд по ТЗ
+---
+# Сервис для распределения запросов между репликами приложения выше
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-app-service
+spec:
+  selector:
+    app: web-app
+  ports:
+  - protocol: TCP
+    port: 80
+    targetPort: 80
+  type: ClusterIP # используем пул адресов из кластера
+---
+# Джобы для рескейла количества реплик в заивисимости от дня и ночи
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: scale-webapp-night
+spec:
+  schedule: "0 0 * * *" # каждую ночь в полночь
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: scale-container
+            image: bitnami/kubectl # используем контейнер с установленной kubectl из репозитория bitnami
+            command:
+              - /bin/sh
+              - -c
+              - kubectl scale deployment web-app --replicas=1 # скейлим
+          restartPolicy: OnFailure # не сработает -> перезапускаем контейнер
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: scale-webapp-day
+spec:
+  schedule: "0 7 * * *" # каждое утро в 7:00
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: scale-container
+            image: bitnami/kubectl
+            command:
+              - /bin/sh
+              - -c
+              - kubectl scale deployment web-app --replicas=3
+          restartPolicy: OnFailure 
+---
+# Внешний балансировщик нагрузки, который связывается с сервисом для обмена запросами между репликами нашего приложения
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-app-ingress
+spec:
+  rules:
+    - host: web-app.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web-app-service
+                port:
+                  number: 80
